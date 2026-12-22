@@ -18,8 +18,8 @@ DEPLOYMENT / owner+mode (документация; скрипт сам прав�
   * Итог youtube-заявки НИКОГДА не определяется одним лишь state='playing':
     reconcile_stream() читает START/END/SKIP из <stream_id>.jsonl и опрашивает
     GET /status?stream_id=... до проверки depth-1.
-  * Строгий порядок по created (независимо от kind); второй очереди нет,
-    приоритета типов нет.
+  * Ручные позиции пульта, затем DJ-заявки и круг слушателей.
+    Файлы и потоки делят одну очередь.
   * Сеть (GET/POST/UNIX-socket) НИКОГДА не вызывается под flock: под локом
     только чтение/запись queue.json и планирование решений.
 
@@ -31,6 +31,8 @@ Env overrides для тестов:
 import os, sys, json, time, uuid, socket, fcntl, re
 import urllib.request, urllib.parse, urllib.error
 from pathlib import Path
+
+import radio_order
 
 BASE = Path(os.environ.get("BASE") or "/var/lib/avoska/radio_dj")
 QUEUE = BASE / "queue.json"
@@ -112,7 +114,7 @@ def item_kind(it):
 
 
 def ordered_items(st):
-    """Единственный источник порядка: created, tie-break по индексу в файле."""
+    """Обход событий в хронологическом порядке, без выбора нового трека."""
     pairs = list(enumerate(st.get("items") or []))
     pairs.sort(key=lambda p: (str(p[1].get("created") or "\uffff"), p[0]))
     return [it for _, it in pairs]
@@ -167,6 +169,8 @@ def reconcile(st, native_len=-1):
         iid = it["id"]
         state = it.get("state")
         if iid in played:
+            if state in ACTIVE and radio_order.record_play(st, it):
+                changed = True
             new = "done"
             if str(it.get("rid") or "") != played[iid]:
                 it["rid"] = played[iid]
@@ -259,7 +263,7 @@ def stream_events(stream_id):
 
 
 def feeder_enqueue(it, stream_id):
-    """POST /enqueue. Возвращает (ACK, детали). stream_id уже в item."""
+    """POST /enqueue. None означает потерю ответа, False — явный отказ."""
     payload = {
         "stream_id": stream_id,
         "item": str(it.get("id") or ""),
@@ -285,7 +289,7 @@ def feeder_enqueue(it, stream_id):
             raw = ""
         code = e.code
     except Exception as e:
-        return False, "ERR feeder: %s" % e
+        return None, "ERR feeder: %s" % e
     if code >= 400:
         return False, "ERR feeder HTTP %d %s" % (code, raw[:120])
     d = None
@@ -377,6 +381,8 @@ def reconcile_stream(st, now=None):
 
         new, err = state, str(it.get("error") or "")
         types = {t for t, _ in stream_events(sid)}
+        if ("START" in types or "END" in types) and radio_order.record_play(st, it):
+            changed = True
         if "END" in types:
             new, err = "done", ""
         elif "SKIP" in types:
@@ -392,7 +398,7 @@ def reconcile_stream(st, now=None):
             # START ещё не было: ждём RECOVERY_SEC, затем статус фидера решает.
             if claim_age(it, now) <= RECOVERY_SEC:
                 continue
-            if attempts >= MAX_STREAM_ATTEMPTS:
+            if attempts >= MAX_STREAM_ATTEMPTS and state != "handing_unknown":
                 new, err = "error", "attempts exhausted"
             else:
                 polls.append({"id": it["id"], "sid": sid, "retry_if_absent": True})
@@ -426,6 +432,8 @@ def apply_poll_results(st, polls):
             continue
         status = p.get("status")
         types = {t for t, _ in stream_events(sid)}
+        if ("START" in types or "END" in types) and radio_order.record_play(st, it):
+            changed = True
         if "END" in types:
             new, err = "done", ""
         elif "SKIP" in types:
@@ -445,7 +453,7 @@ def apply_poll_results(st, polls):
             attempts = int(it.get("stream_attempts") or 0)
             retryable = (
                 (p.get("retry_if_absent") and status == "absent")
-                or (status in STATUS_TERMINAL
+                or (status in STATUS_TERMINAL and state != "handing_unknown"
                     and not types.intersection(("SKIP", "ERROR")))
             )
             if retryable and attempts < MAX_STREAM_ATTEMPTS:
@@ -491,7 +499,12 @@ def apply_retry_results(st, retries):
         it = by_id.get(r.get("id"))
         if it is None or str(it.get("stream_id") or "") != r.get("sid"):
             continue
-        if r.get("ok"):
+        if it.get("state") != "claiming":
+            continue
+        if r["ok"] is None:
+            it["state"] = "handing_unknown"
+            it["error"] = str(r.get("detail", ""))[:160]
+        elif r["ok"]:
             it["state"] = "handing"
             it["error"] = ""
             log("reenqueued %s sid=%s attempt=%d" % (it.get("id"), r["sid"], r["attempt"]))
@@ -681,7 +694,8 @@ def _run_tick():
         if any(i.get("state") in ACTIVE for i in st["items"]):
             log("active item exists, skip")
             return 0
-        for it in ordered_items(st):
+        radio_order.arrange(st)
+        for it in st["items"]:
             if it.get("state") != "pending":
                 continue
             if (item_kind(it) == "youtube"
@@ -729,8 +743,13 @@ def _run_tick():
     try:
         st = load()
         it = next((i for i in st["items"] if i["id"] == cand["id"]), None)
-        if it is not None:
-            if ok:
+        if it is not None and it.get("state") == "claiming" and (
+                kind != "youtube" or it.get("stream_id") == sid):
+            if ok is None:
+                # Фидер мог принять трек. Проверяем журнал и статус по тому же sid.
+                it["state"] = "handing_unknown"
+                it["error"] = str(detail)[:160]
+            elif ok:
                 it["state"] = "handing"
                 if kind == "file":
                     it["rid"] = detail
