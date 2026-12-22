@@ -122,6 +122,19 @@ class DispatcherTests(unittest.TestCase):
         with patch.object(d.time, "time", return_value=110):
             self.assertFalse(d.is_duplicate(42, "Song", ""))
 
+    def test_only_public_request_stores_announcement_name(self):
+        import sys
+        from unittest.mock import patch
+        (self.queue_dir / "announce_requests.json").write_text('{"enabled":true}')
+        with patch.object(sys, "path", [str(STAGING), *sys.path]):
+            for i, flag in enumerate([False, True, None, "0"]):
+                req = dict(uid=i+1, nick="Listener", title="Song", priv=flag, url=URL)
+                self.mod.process_one(req, "req-" + str(i))
+                rows = self.queue_items()
+                self.assertEqual(rows[-1].get("announcement_name"), "Listener" if i == 0 else None)
+                rows[-1]["state"] = "done"
+                self.mod.queue_save({"items": rows})
+
     def test_booth_origin_and_active_video_duplicate(self):
         d = self.mod
         req = {"origin": "pult", "uid": 0, "title": "Song", "url": URL}

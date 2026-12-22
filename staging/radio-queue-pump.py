@@ -12,7 +12,7 @@ DEPLOYMENT / owner+mode (документация; скрипт сам прав�
     новый claim, сразу exit. YouTube НЕ ждёт воспроизведения: ACK фидера
     это уже конец тика.
   * item.kind == 'file'    -> старый путь djs.push_named + журнал
-                              PUSH/ACCEPTED/PLAY (логика сохранена).
+                              PUSH/ACCEPTED/PLAY и контроль таймаута.
     item.kind == 'youtube' -> stream_id генерируется pump ДО POST /enqueue,
                               пишется в item, вызов фидера, ACK -> handing.
   * Итог youtube-заявки НИКОГДА не определяется одним лишь state='playing':
@@ -29,6 +29,7 @@ Env overrides для тестов:
     RADIO_RES_DIR (каталог одноразовых playback-результатов).
 """
 import os, sys, json, time, uuid, socket, fcntl, re
+import subprocess
 import urllib.request, urllib.parse, urllib.error
 from pathlib import Path
 
@@ -150,6 +151,9 @@ def journal_events():
 
 def reconcile(st, native_len=-1):
     """Только file-заявки: журнал PUSH/ACCEPTED/PLAY и длина native-очереди."""
+    if not any(item_kind(i) == "file" and i.get("state") in ACTIVE
+               for i in st["items"]):
+        return False
     ev = journal_events()
     played = {}
     accepted = {}
@@ -164,45 +168,31 @@ def reconcile(st, native_len=-1):
 
     changed = False
     for it in st["items"]:
-        if item_kind(it) != "file":
-            continue  # youtube-итог решает reconcile_stream(), не журнал
+        if item_kind(it) != "file" or it.get("state") not in ACTIVE:
+            continue
         iid = it["id"]
         state = it.get("state")
         if iid in played:
-            if state in ACTIVE and radio_order.record_play(st, it):
+            if radio_order.record_play(st, it):
                 changed = True
             new = "done"
             if str(it.get("rid") or "") != played[iid]:
                 it["rid"] = played[iid]
                 changed = True
-        elif state in ("done", "error"):
-            new = state
         elif iid in accepted or iid in pushed:
             rid_s = accepted.get(iid) or pushed.get(iid)
-            if native_len >= 0:
-                try:
-                    lost = int(rid_s) > native_len
-                except (TypeError, ValueError):
-                    lost = True
-            else:
-                lost = False
-            new = "pending" if lost else "handing_unknown"
-            if lost:
-                it["rid"] = ""
-            elif str(it.get("rid") or "") != rid_s:
+            # RID identifies a request, never its position in the queue.
+            if str(it.get("rid") or "") != rid_s:
                 it["rid"] = rid_s
-            changed = True
-        elif state == "claiming":
-            if claim_age(it) > RECOVERY_SEC:
-                new = "pending"
-                it["rid"] = ""
                 changed = True
-            else:
-                new = state
-        elif state in ("handing", "handing_unknown", "playing"):
             new = "handing_unknown"
         else:
             new = state
+        if (new in ACTIVE and native_len == 0
+                and claim_age(it) > FILE_GRACE):
+            # A second push can duplicate an accepted track. Retire this ID.
+            new = "error"
+            it["error"] = "no PLAY after file handoff"
         if new != state:
             it["state"] = new
             it["updated"] = stamp()
@@ -345,6 +335,20 @@ def feeder_stream_status(stream_id):
     return None                             # неизвестно: НЕ absent, НЕ retry
 
 
+QUEUE_TIMEOUT = float(os.getenv("RADIO_QUEUE_TIMEOUT", "300"))
+
+
+def expire_queued(sid):
+    # Old feeders lack /expire. Never use /skip here, it can stop live audio.
+    url = urllib.parse.urljoin(FEEDER_STATUS_URL, "expire") + "?" + urllib.parse.urlencode({"stream_id": sid})
+    try:
+        with urllib.request.urlopen(url, data=b"", timeout=FEEDER_TIMEOUT) as response:
+            result = json.load(response)
+        return result.get("expired") is True and result.get("stream_id") == sid
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def reconcile_stream(st, now=None):
     """Под flock: собрать решения, НЕ вызывать сеть.
 
@@ -387,7 +391,7 @@ def reconcile_stream(st, now=None):
             new, err = "done", ""
         elif "SKIP" in types:
             reason = skip_event_reason(sid)
-            if requested_skip(reason) or client_disconnect(reason):
+            if requested_skip(reason) or ("START" in types and client_disconnect(reason)):
                 new, err = "done", ""
             else:
                 new, err = "error", "stream skipped: " + reason[:120]
@@ -398,11 +402,9 @@ def reconcile_stream(st, now=None):
             # START ещё не было: ждём RECOVERY_SEC, затем статус фидера решает.
             if claim_age(it, now) <= RECOVERY_SEC:
                 continue
-            if attempts >= MAX_STREAM_ATTEMPTS and state != "handing_unknown":
-                new, err = "error", "attempts exhausted"
-            else:
-                polls.append({"id": it["id"], "sid": sid, "retry_if_absent": True})
-                continue
+            polls.append({"id": it["id"], "sid": sid, "retry_if_absent": True,
+                          "expire": QUEUE_TIMEOUT > 0 and claim_age(it, now) >= QUEUE_TIMEOUT})
+            continue
 
         if new != state:
             it["state"] = new
@@ -436,9 +438,11 @@ def apply_poll_results(st, polls):
             changed = True
         if "END" in types:
             new, err = "done", ""
+        elif status == "expired":
+            new, err = "error", "queue timeout"
         elif "SKIP" in types:
             reason = skip_event_reason(sid)
-            if requested_skip(reason) or client_disconnect(reason):
+            if requested_skip(reason) or ("START" in types and client_disconnect(reason)):
                 new, err = "done", ""
             else:
                 new, err = "error", "stream skipped: " + reason[:120]
@@ -629,7 +633,61 @@ def lock_close(fp):
         fp.close()
 
 
-def _run_tick():
+FILE_GRACE = float(os.getenv("RADIO_FILE_GRACE", "180"))
+
+
+def local_file_error(uri):
+    if not uri or any(c in uri for c in ("\r", "\n", "\0")):
+        return "invalid path"
+    if not uri.startswith("/"):
+        return ""  # Leave remote URIs and Liquidsoap protocols to the player.
+    try:
+        path = Path(uri)
+        if not path.is_file() or not path.stat().st_size:
+            return "missing or empty file"
+    except OSError:
+        return "unreadable file"
+    binary = os.environ.get("RADIO_PROBE_FFMPEG")
+    if binary:
+        # Decode a short audio sample outside flock. Never follow network URLs.
+        try:
+            result = subprocess.run(
+                [binary, "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+                 "-i", uri, "-map", "0:a:0", "-t", "0.1", "-ac", "1",
+                 "-ar", "8000", "-f", "s16le", "pipe:1"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""  # An unavailable probe must not disable the music library.
+        if result.returncode or not result.stdout:
+            return "cannot decode audio"
+    return ""
+
+
+class TickQueue:
+    """Reuse the snapshot only under flock and only until another writer saves."""
+    def __init__(self):
+        self.key = None
+
+    def version(self):
+        try:
+            f = QUEUE.stat()
+            return f.st_ino, f.st_size, f.st_mtime_ns, f.st_ctime_ns
+        except FileNotFoundError:
+            return None
+
+    def read(self):
+        key = self.version()
+        if key is None or key != self.key:
+            self.data = load()
+            self.key = key
+        return self.data
+
+    def write(self, data):
+        save(data)
+        self.data, self.key = data, self.version()
+
+
+def _run_tick(cache):
     if not enabled():
         return 0
     fp = None
@@ -654,30 +712,36 @@ def _run_tick():
 
     # 1) Под локом: stream-reconcile только планирует GET/POST.
     try:
-        st = load()
+        st = cache.read()
+        if not any(i.get("state") in ACTIVE or i.get("state") == "pending"
+                   for i in st["items"]):
+            return 0
         changed, polls = reconcile_stream(st)
         if changed:
-            save(st)
+            cache.write(st)
     finally:
         lock_close(fp)
 
     # 2) Без flock: сетевые GET /status и local socket djs.length.
     for p in polls:
         p["status"] = feeder_stream_status(p["sid"])
+        if p.get("expire") and p["status"] == "queued" and expire_queued(p["sid"]):
+            p["status"] = "expired"
     try:
         native_len = int(sock_cmd("djs.length").splitlines()[0])
     except Exception:
         native_len = -1
 
     # 3) Под локом: применить статусы и подготовить ретраи.
-    fp = lock_open()
-    try:
-        st = load()
-        changed, retries = apply_poll_results(st, polls)
-        if changed:
-            save(st)
-    finally:
-        lock_close(fp)
+    if polls:
+        fp = lock_open()
+        try:
+            st = cache.read()
+            changed, retries = apply_poll_results(st, polls)
+            if changed:
+                cache.write(st)
+        finally:
+            lock_close(fp)
 
     # 4) Без flock: повторные POST /enqueue.
     for r in retries:
@@ -686,13 +750,13 @@ def _run_tick():
     # 5) Под локом: записать исход ретраев, старый file-путь, depth-1, claim.
     fp = lock_open()
     try:
-        st = load()
-        if apply_retry_results(st, retries):
-            save(st)
-        if reconcile(st, native_len):
-            save(st)
+        st = cache.read()
+        changed = apply_retry_results(st, retries)
+        if reconcile(st, native_len) or changed:
+            cache.write(st)
         if any(i.get("state") in ACTIVE for i in st["items"]):
-            log("active item exists, skip")
+            return 0
+        if native_len != 0:
             return 0
         radio_order.arrange(st)
         for it in st["items"]:
@@ -703,7 +767,7 @@ def _run_tick():
                 it["state"] = "error"
                 it["error"] = "attempts exhausted"
                 it["updated"] = stamp()
-                save(st)
+                cache.write(st)
                 continue
             cand = it
             break
@@ -719,7 +783,7 @@ def _run_tick():
             sid = new_stream_id()
             cand["stream_id"] = sid
             cand["error"] = ""
-        save(st)
+        cache.write(st)
     finally:
         lock_close(fp)
 
@@ -728,7 +792,12 @@ def _run_tick():
         ok, detail = feeder_enqueue(cand, sid)
     else:
         try:
-            resp = sock_cmd("djs.push_named %s %s" % (cand["id"], cand["uri"]))
+            uri = cand.get("uri") or ""
+            error = local_file_error(uri)
+            if error:
+                resp = "ERR " + error
+            else:
+                resp = sock_cmd("djs.push_named %s %s" % (cand["id"], uri))
         except Exception as e:
             resp = "ERR socket: %s" % e
         first = resp.splitlines()[0] if resp else ""
@@ -736,12 +805,17 @@ def _run_tick():
         # Такой ответ НЕ означает, что трек реально поставлен в native queue.
         m = re.match(r"OK queued (\d+)$", first) if "DUP" not in first else None
         rid = m.group(1) if m else ""
-        ok, detail = bool(rid), rid or first
+        ok = None
+        if rid:
+            ok = True
+        elif first.startswith("ERR ") and not first.startswith("ERR socket"):
+            ok = False
+        detail = rid or first
 
     # 7) Под локом: записать результат network-вызова.
     fp = lock_open()
     try:
-        st = load()
+        st = cache.read()
         it = next((i for i in st["items"] if i["id"] == cand["id"]), None)
         if it is not None and it.get("state") == "claiming" and (
                 kind != "youtube" or it.get("stream_id") == sid):
@@ -757,7 +831,10 @@ def _run_tick():
                 log("pushed %s %s=%s" % (it["id"], "sid" if kind == "youtube" else "rid", detail))
             else:
                 attempts = int(it.get("stream_attempts") or 0)
-                if kind == "youtube" and attempts >= MAX_STREAM_ATTEMPTS:
+                if kind == "file":
+                    it["state"] = "error"
+                    it["error"] = str(detail)[:160]
+                elif attempts >= MAX_STREAM_ATTEMPTS:
                     it["state"] = "error"
                     it["error"] = ("attempts exhausted: %s" % detail)[:160]
                 else:
@@ -768,7 +845,7 @@ def _run_tick():
                     it["stream_id"] = ""
                 log("push failed %s: %s" % (it["id"], str(detail)[:120]))
             it["updated"] = stamp()
-            save(st)
+            cache.write(st)
     finally:
         lock_close(fp)
     return 0
@@ -776,17 +853,18 @@ def _run_tick():
 
 def main():
     """Один тик + финальная одноразовая публикация playback-ошибок."""
+    cache = TickQueue()
     try:
-        return _run_tick()
+        return _run_tick(cache)
     finally:
         # Все переходы состояния уже записаны внутри тика; здесь только
         # дописываем результат для чата, под тем же локом очереди.
         try:
             fp = lock_open()
             try:
-                st = load()
+                st = cache.read()
                 if notify_playback_errors(st):
-                    save(st)
+                    cache.write(st)
             finally:
                 lock_close(fp)
         except Exception as e:

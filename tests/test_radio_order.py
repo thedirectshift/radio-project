@@ -23,6 +23,20 @@ def play(state):
 
 
 class QueueOrder(unittest.TestCase):
+    def test_manual_first_then_dj_then_round_robin_100(self):
+        items = [track(f"{name}{i}", uid) for name,uid in (("A",1),("B",2))
+                 for i in range(25)]
+        dj = [f"DJ{i}" for i in range(50)]
+        state = {"items": items + [track(name) for name in dj]}
+        for _ in dj:
+            self.assertTrue(radio_order.move(state, "A0", "up")["ok"])
+        expected = ["A0", *dj, "B0"] + [f"{name}{i}" for i in range(1,25)
+                                         for name in ("A","B")]
+        for name in expected:
+            state = json.loads(json.dumps(state))
+            self.assertEqual(play(state), name)
+        self.assertTrue(all(x["state"] == "done" for x in state["items"]))
+
     def test_move_over_dj_and_resume_chat_after_reload(self):
         state = {"items": [track("A1", 1), track("A2", 1), track("B1", 2),
                            track("B2", 2), track("DJ1"), track("DJ2")]}

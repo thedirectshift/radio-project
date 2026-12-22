@@ -49,5 +49,31 @@ class PumpEventTest(unittest.TestCase):
         self.assertEqual(retries, [])
 
 
+class SnapshotTests(unittest.TestCase):
+    def test_same_tick_observes_replacement(self):
+        m.save({"items":[]})
+        cache = m.TickQueue()
+        with patch.object(m, "load", wraps=m.load) as read:
+            for _ in range(100):
+                self.assertEqual(cache.read()["items"], [])
+            self.assertEqual(read.call_count, 1)
+            m.save({"items":[{"id":"DJ"}]})
+            self.assertEqual(cache.read()["items"][0]["id"], "DJ")
+            self.assertEqual(read.call_count, 2)
+
+
+    def test_bad_file_batch(self):
+        bad = ROOT / "bad.mp3"
+        bad.write_bytes(b"not audio")
+        empty = ROOT / "empty.mp3"
+        empty.touch()
+        with patch.dict(os.environ, {"RADIO_PROBE_FFMPEG":"ffmpeg"}), patch.object(
+                m.subprocess, "run", return_value=m.subprocess.CompletedProcess([],1,b"")) as probe:
+            for i in range(100):
+                path = (bad, empty, ROOT / "missing")[i % 3]
+                self.assertTrue(m.local_file_error(str(path)))
+            self.assertEqual(probe.call_count, 34)
+
+
 if __name__ == '__main__':
     unittest.main()

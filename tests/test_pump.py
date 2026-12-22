@@ -53,6 +53,11 @@ def make_feeder_handler(feeder):
                 pass
 
         def do_POST(self):
+            if self.path.startswith("/expire?"):
+                sid = self.path.partition("stream_id=")[2]
+                if getattr(feeder, "expire", False):
+                    return self.reply(200, {"stream_id": sid, "expired": True})
+                return self.reply(404, {})
             n = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(n).decode("utf-8", "replace")
             try:
@@ -119,7 +124,7 @@ class FakeLiquidsoap:
         self.journal_dir = journal_dir
         self.order = order
         self.commands = []
-        self.length = "999"
+        self.length = "0"
         self.rid = 10
         self.seq = 0
         outer = self
@@ -205,6 +210,11 @@ class PumpTest(unittest.TestCase):
 
     # ----- helpers -------------------------------------------------------
     def write_state(self, items):
+        for row in items:
+            if row["uri"].startswith("/srv/radio/music/"):
+                path = self.work / Path(row["uri"]).name
+                path.write_bytes(b"fixture")
+                row["uri"] = str(path)
         self.queue.write_text(json.dumps({"version": 1, "items": items}, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def read_state(self):
@@ -260,7 +270,7 @@ class PumpTest(unittest.TestCase):
         self.tick()
         state = self.read_state()
         state["items"].append(item("DJ", "file", "", origin="pult"))
-        self.queue.write_text(json.dumps(state))
+        self.write_state(state["items"])
         self.tick()
         self.assertEqual(self.order, [("push", "A1")])
         for iid in ("A1", "DJ", "B"):
@@ -450,6 +460,36 @@ class PumpTest(unittest.TestCase):
         self.tick()
         self.assertEqual(len(self.feeder.enqueues), 0)
         self.assertEqual(self.find("YT1")["state"], "done")
+
+    def test_second_attempt_waits_for_confirmed_expiry(self):
+        sid = "waiting"
+        self.handing(sid, attempts=2, with_start=False)
+        self.feeder.status_overrides[sid] = "queued"
+        self.tick()
+        self.assertEqual(self.find("YT1")["state"], "handing")
+        self.feeder.expire = True
+        self.tick()
+        self.assertEqual(self.find("YT1")["error"], "queue timeout")
+        self.assertFalse(self.feeder.enqueues)
+
+    def test_files_and_lost_play(self):
+        rows = [item(name, "file", "") for name in ("missing","empty","broken","next")]
+        for row in rows[:2]:
+            row["uri"] = str(self.work / row["id"])
+        (self.work / "empty").touch()
+        self.write_state(rows)
+        for _ in range(3):
+            self.tick()
+        self.assertEqual(self.order, [("push", "broken")])
+        self.old_claim("broken")
+        self.liq.length = "1"
+        self.tick()
+        self.assertEqual(len(self.order), 1)
+        self.liq.length = "0"
+        self.tick()
+        self.assertEqual(self.order[-1], ("push","next"))
+        for row in rows[:3]:
+            self.assertEqual(self.find(row["id"])["state"], "error")
 
     def test_i_no_start_status_queued_no_second_enqueue(self):
         sid = "st-nostart-queued"

@@ -1414,7 +1414,8 @@ def queue_add_log(uri, ident, request_id, source, res):
 
 
 def queue_add(uri, title="", request_id="", source="radio-dispatch",
-              kind="", video_id="", artist="", requester_uid=0, origin="chat"):
+              kind="", video_id="", artist="", requester_uid=0, origin="chat",
+              announcement_name=""):
     """Добавляет заявку в формате dj_q_add из homepage.py.
 
     Старый вызов (uri, title, request_id, source) работает как раньше.
@@ -1466,6 +1467,8 @@ def queue_add(uri, title="", request_id="", source="radio-dispatch",
             item["origin"] = "pult"
         elif requester_uid:
             item["requester_uid"] = str(requester_uid)
+            if announcement_name and is_youtube and origin == "chat":
+                item["announcement_name"] = announcement_name
         if is_youtube:
             item["kind"] = "youtube"
             item["video_id"] = video_id
@@ -1542,6 +1545,10 @@ def process_one(req, rid):
         return 0
 
     owner = {"requester_uid": uid, "origin": req.get("origin", "chat")}
+    if (QUEUE_DIR / "announce_requests.json").is_file():
+        import radio_announcements as speech
+        if speech.enabled(QUEUE_DIR):
+            owner["announcement_name"] = speech.public_name(req)
     target_hint = {
         k: req.get(k)
         for k in ("uid", "nick", "priv", "quote", "chat_id")
