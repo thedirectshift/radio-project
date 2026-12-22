@@ -86,6 +86,7 @@ class FeederTest(unittest.TestCase):
         self.saved_env = {}
         overrides = {
             "HYBRID_EVENT_DIR": str(self.events),
+            "HYBRID_METADATA_MODE": "socket",
             "HYBRID_LIQ_SOCK": str(self.liq_path),
             "HYBRID_SILENCE_SEC": "0",
             "HYBRID_RATE": "0",
@@ -153,6 +154,49 @@ class FeederTest(unittest.TestCase):
             return e.code, json.loads(e.read().decode("utf-8", "replace") or "{}")
 
     # ----- tests ---------------------------------------------------------
+    def test_id3_one_response_per_track_without_socket_metadata(self):
+        self.mod.ID3_MODE = True
+        self.mod.MIN_AUDIO_BYTES = 1
+        # A slow response must still start with ID3, not keepalive MP3 frames.
+        self.mod.SILENCE = b"keepalive"
+        self._script("encoder.py", "import sys,time; time.sleep(0.3); "
+                     "sys.stdout.buffer.write(b'ID3' + b'x'*4096)")
+        base = self.start_http()
+        for sid in ("first", "second"):
+            self.assertEqual(self.request(base + "/enqueue", {
+                "url": "http://127.0.0.1/sample", "stream_id": sid, "title": sid
+            })[0], 200)
+        for sid in ("first", "second"):
+            with urllib.request.urlopen(base + "/stream", timeout=5) as response:
+                self.assertEqual(response.read(), b"ID3" + b"x"*4096)
+            self.assertEqual([e["event"] for e in self.event_rows(sid)],
+                             ["RESOLVING", "START", "END"])
+        self.assertEqual(self.liq.lines, [])
+
+    def test_default_metadata_follows_audio_write(self):
+        self.assertFalse(self.mod.ID3_MODE)
+        self.mod.MIN_AUDIO_BYTES = 1
+        self._script("encoder.py", "import sys; sys.stdout.buffer.write(b'x'*4096)")
+        base = self.start_http()
+        sid = "legacy"
+        self.request(base + "/enqueue", {
+            "url": "http://127.0.0.1/sample", "stream_id": sid, "title": "Track A"
+        })
+        written = []
+        lines = self.liq.lines
+
+        class Sink:
+            def write(self, data):
+                written.append((len(data), list(lines)))
+
+        handler = self.mod.H.__new__(self.mod.H)
+        handler.wfile = Sink()
+        handler._stream()
+        self.assertEqual(written[0][1], [])
+        self.assertEqual(len(lines), 1)
+        self.assertEqual([e["event"] for e in self.event_rows(sid)],
+                         ["RESOLVING", "START", "META_SENT", "END"])
+
     def test_repeat_and_atomic_expiry(self):
         base = self.start_http()
         for i in range(100):

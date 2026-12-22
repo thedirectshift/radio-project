@@ -26,6 +26,15 @@ if "LAB_LIBS" in os.environ: os.environ["DYLD_LIBRARY_PATH"]=os.environ["LAB_LIB
 subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","sine=frequency=250:duration=5",
                 "-metadata","title=Rotation","-codec:a","libmp3lame",str(base/"rotation.mp3")],check=True)
 template = Path(__file__).with_name("lab.liq").read_text()
+if os.getenv("LAB_STREAMS") == "1":
+    rotation = 'radio = fallback(track_sensitive=true,[q,voices,single("LAB_ROOT/rotation.mp3")])'
+    if template.count(rotation) != 1 or template.count("delay=0.50") != 1:
+        parser.error("Unexpected Liquidsoap template, check the stream input and ICY delay")
+    # Keep network reads on a separate clock. A short HTTP response may
+    # otherwise finish decoding before the ICY timer has a chance to run.
+    source = ('radio = buffer(buffer=0.15, max=10., '
+              'input.http(poll_delay=0.1, timeout=30., "http://127.0.0.1:29809/stream"))')
+    template = template.replace(rotation, source).replace("delay=0.50", "delay=0.56")
 (base/"test.liq").write_text(template.replace("LAB_PASSWORD", password).replace("LAB_ROOT", str(base)))
 (base / 'lab.xml').write_text(f"""<icecast>
 <location>Local</location><admin>lab@localhost</admin>

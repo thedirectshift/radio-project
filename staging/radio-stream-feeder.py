@@ -61,6 +61,9 @@ class BodyTooLarge(Exception):
     """POST Content-Length exceeds MAX_BODY."""
 
 
+ID3_MODE = os.getenv("HYBRID_METADATA_MODE") == "id3"
+
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
@@ -767,7 +770,8 @@ class H(BaseHTTPRequestHandler):
                         else:
                             # yt-dlp ещё открывает поток: держим Liquidsoap
                             # тишиной, чтобы не было таймаута до START.
-                            if SILENCE:
+                            # A keepalive MP3 would hide the real ID3 header.
+                            if SILENCE and not ID3_MODE:
                                 chunk = SILENCE[keepalive_pos:keepalive_pos + CHUNK]
                                 if not chunk:
                                     keepalive_pos = 0
@@ -792,7 +796,8 @@ class H(BaseHTTPRequestHandler):
                                     title=str(job.get("title") or ""),
                                     artist=str(job.get("artist") or ""),
                                     bounded=TEST_SEC or "full")
-                        send_yt_meta(job)
+                        if not ID3_MODE:
+                            send_yt_meta(job)
                     sent += len(data)
                     if RATE > 0:
                         time.sleep(len(data) / float(RATE))
@@ -860,6 +865,9 @@ class H(BaseHTTPRequestHandler):
                     set_state(job, "error")
                 with lock:
                     current = None
+
+            if ID3_MODE:
+                return  # New connection and decoder for the next ID3 header.
 
 
 def main():

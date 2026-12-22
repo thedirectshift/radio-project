@@ -54,8 +54,27 @@ def analyze(run, count):
         assert [i for i,t in tones if i or tones[0][1]<t<tones[-1][1]].count(0)==0
         q=json.loads((run/'queue.json').read_text())['items']
         assert len(q)==100 and all(t['state']=='done' for t in q)
+        streaming = any(t.get("kind") == "youtube" for t in q)
+        if streaming:
+            assert len({t["stream_id"] for t in q}) == count
+            for item in q:
+                assert item["stream_attempts"] == 1
+                path = run / "events" / (item["stream_id"] + ".jsonl")
+                events = [json.loads(row)["event"] for row in path.read_text().splitlines()]
+                assert events == ["RESOLVING","START","END"], events
+            assert not any(title == "Origin" for _,title in labels)
         (run/'timing.csv').write_text('track,audio_s,icy_s,delta_ms\n'+''.join(','.join(map(str,row))+'\n' for row in rows))
         assert min(ms) >= 0, "title preceded the corresponding audio"
+        if streaming:
+            # One detection every 10 ms. Require the matching tone to still
+            # be audible when the title reaches the listener.
+            duration = {i: frames*10 for i,_,frames in segments if frames >= 10}
+            for i,_,_,delta in rows:
+                assert delta < duration[i], f"late title for {i}: {delta} ms"
+            gaps = [round(1000*(b-a))-duration[i]
+                    for (i,a),(_,b) in zip(tones,tones[1:]) if i]
+            print("Approx. inter-track gaps in ms (median, max):",
+                  statistics.median(gaps), max(gaps))
 
 if __name__=='__main__':
     analyze(Path(sys.argv[1]), int(sys.argv[2]) if len(sys.argv)>2 else 100)

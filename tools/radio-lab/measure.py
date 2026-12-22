@@ -27,6 +27,10 @@ d=load('dispatch')
 # The lab has no service accounts. Keep generated files owned by this user.
 import types
 d.shutil=types.SimpleNamespace(chown=lambda *args,**kwargs: None)
+external = os.getenv("LAB_STREAMS") == "1"
+if external:
+    import streams
+    origin, samples = streams.start(run, load)
 p=load('queue-pump')
 assert p.sock_cmd('djs.length').splitlines()[0]=='0'
 for uid in range(4):
@@ -35,8 +39,12 @@ for uid in range(4):
         path=run/f'track{i:03d}.mp3'
         subprocess.run(['ffmpeg','-loglevel','error','-f','lavfi','-i',
                         f'sine=frequency={400+20*i}:duration=1.2',
-                        '-metadata','title='+title,'-codec:a','libmp3lame',str(path)],check=True)
-        a=d.queue_add(str(path),title,request_id=f'r{i}',requester_uid=uid+1)
+                        '-metadata','title='+('Origin' if external else title),'-codec:a','libmp3lame',str(path)],check=True)
+        if external:
+            samples['/'+path.name] = path.read_bytes()
+        uri = origin+'/'+path.name if external else str(path)
+        a=d.queue_add(uri,title,request_id=f'r{i}',requester_uid=uid+1,
+                      kind='youtube' if external else 'file')
         assert a["ok"] and not a.get("duplicate"), a
 stop=threading.Event()
 def pump():
@@ -51,6 +59,8 @@ assert port in (29800,29801)
 h=http.client.HTTPConnection('127.0.0.1',port,timeout=8)
 h.request('GET','/live',headers={'Icy-MetaData':'1'})
 r=h.getresponse()
+if r.status != 200 or not r.getheader("icy-metaint"):
+    raise RuntimeError(f"Icecast /live unavailable or missing ICY metadata (HTTP {r.status})")
 size=int(r.getheader('icy-metaint'))
 worker=threading.Thread(target=pump,daemon=True)
 worker.start()

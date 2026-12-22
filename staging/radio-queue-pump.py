@@ -247,6 +247,8 @@ def stream_events(stream_id):
             t = str(t).strip().upper()
             if t:
                 out.append((t, d))
+    except FileNotFoundError:
+        pass  # The feeder creates the journal on the first event.
     except Exception as e:
         log("stream events read failed %s: %s" % (stream_id, e))
     return out
